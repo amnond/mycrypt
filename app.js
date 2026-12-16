@@ -29,6 +29,7 @@
 
         // CSRF token issued by manager.php, plus state used by the lock logic.
         var g_csrf = null;
+        var g_file_sha256 = null;
         var g_unsaved = false;
         var g_lock_timer = null;
         var g_hidden_at = 0;
@@ -230,13 +231,16 @@
             for (var field of ['username', 'password', 'URL', 'notes']) {
                 var id = `id_login_val_${field}`;
                 var val = gebi(id).value;
-                if (val && val !== '') {
-                    if (pwrec[field] !== val) {
-                        modified = true;
+                var prev = (field in pwrec) ? pwrec[field] : '';
+                if (prev !== val) {
+                    modified = true;
+                    if (val === '') {
+                        delete pwrec[field];
+                    } else {
                         pwrec[field] = val;
-                        if (field == 'password') {
-                            pwrec.passphraseModifyTime = now;
-                        }
+                    }
+                    if (field == 'password') {
+                        pwrec.passphraseModifyTime = now;
                     }
                 }
             }
@@ -397,7 +401,7 @@
             gebi(`id_btn_ren_login`).onclick = function() {
                 var newname = gebi('id_ren_login').value.replaceAll('.', '\\.');
                 pwrec.title = newname;
-                var newpath = pwrec.group + "." + pwrec.title; 
+                var newpath = ('group' in pwrec && pwrec.group !== '') ? pwrec.group + "." + pwrec.title : pwrec.title;
                 var selNode = reload_and_expand(newpath)
                 update_unsaved_ui(true);
                 hideModal();
@@ -735,21 +739,41 @@
         function setPassword() {
             var html = `<table style="width:100%; margin-bottom:6px;">
                 <tr>
+                    <td>Current Password</td>
+                    <td><input id="id_cur_password" type="password" style="width:100%;" value="" autocomplete="current-password" spellcheck="false"></td>
+                </tr>
+                <tr>
                     <td>New Password</td>
                     <td><input id="id_new_password" type="password" style="width:100%;" value="" autocomplete="new-password" spellcheck="false"></td>
+                </tr>
+                <tr>
+                    <td>Confirm Password</td>
+                    <td><input id="id_confirm_password" type="password" style="width:100%;" value="" autocomplete="new-password" spellcheck="false"></td>
                 </tr>
                 </table>
                 <button id='id_btn_new_password'>Save</button>&nbsp;
                 <button data-action="close">Cancel</button>
                 `;
 
-            showModal(html, {'focus_id':'id_new_password'});
+            showModal(html, {'focus_id':'id_cur_password'});
 
+            append_password_toggle("id_cur_password", false);
             append_password_toggle("id_new_password", false);
+            append_password_toggle("id_confirm_password", false);
             gebi(`id_btn_new_password`).onclick = function() {
+                var curpass = gebi('id_cur_password').value;
                 var newpass = gebi('id_new_password').value;
+                var confirmpass = gebi('id_confirm_password').value;
+                if (g_passphrase && curpass !== g_passphrase) {
+                    alert('Current master password is incorrect.');
+                    return;
+                }
                 if (newpass === '') {
                     alert('The master password must not be empty.');
+                    return;
+                }
+                if (newpass !== confirmpass) {
+                    alert('New password and confirmation do not match.');
                     return;
                 }
                 g_passphrase = newpass;
@@ -1084,6 +1108,9 @@
                         if (!Object.prototype.hasOwnProperty.call(record, property)) {
                             continue;
                         }
+                        if (property === 'password') {
+                            continue;
+                        }
                         var recval = record[property];
                         if (typeof(recval) !== 'string') {
                             continue;
@@ -1164,11 +1191,17 @@
                 'filename':g_filename,
                 'data':b64_encrypted,
             };
+            if (g_file_sha256) {
+                request.expected_sha256 = g_file_sha256;
+            }
 
             sendJSON(request, function(reply) {
                 if (reply && 'error' in reply) {
                     alert(reply['error']);
                     return;
+                }
+                if (reply && typeof(reply.sha256) === 'string') {
+                    g_file_sha256 = reply.sha256;
                 }
                 update_unsaved_ui(false);
             });
@@ -1459,7 +1492,12 @@
             // Drop all plaintext state.
             g_passphrase = null;
             g_filename = null;
+            g_file_sha256 = null;
+            g_hidden_at = 0;
             g_pwsafe = new PWSafeDB();
+            if (typeof TwoFish !== 'undefined' && typeof TwoFish.clear === 'function') {
+                TwoFish.clear();
+            }
             g_treeview = null;
             g_folders_only = false;
             g_saved_path = null;
@@ -1691,10 +1729,12 @@
                     if (pdb instanceof Error) {
                         g_passphrase = null;
                         g_filename = null;
+                        g_file_sha256 = null;
                         alert(pdb.message);
                         return;
                     }
 
+                    g_file_sha256 = (typeof(reply.sha256) === 'string') ? reply.sha256 : null;
                     update_unsaved_ui(false);
                     resetLockTimer();
                     build_tree();
@@ -1725,6 +1765,7 @@
                     hideModal();
                     g_passphrase = null;
                     g_filename = null;
+                    g_file_sha256 = null;
                     alert('The server returned invalid file data.');
                     return;
                 }
@@ -1840,6 +1881,7 @@
                 if (document.hidden) {
                     g_hidden_at = Date.now();
                 } else if (g_hidden_at && Date.now() - g_hidden_at > AUTO_LOCK_MS) {
+                    g_hidden_at = 0;
                     lockDatabase(false);
                 }
             });

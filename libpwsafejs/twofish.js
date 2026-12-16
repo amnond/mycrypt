@@ -1,5 +1,6 @@
 // http://members.tele2.nl/MAvanEverdingen/Code/code.html
 (function(exports) {
+'use strict';
 
 var tfsKey=[];
 var tfsM=[[],[],[],[]];
@@ -137,11 +138,21 @@ function tfsIrnd(i,blk){
 }
 
 function tfsClose(){
+  for (var i = 0; i < tfsKey.length; i++) {
+    tfsKey[i] = 0;
+  }
+  for (var j = 0; j < tfsM.length; j++) {
+    if (Array.isArray(tfsM[j])) {
+      for (var k = 0; k < tfsM[j].length; k++) {
+        tfsM[j][k] = 0;
+      }
+    }
+  }
   tfsKey=[];
   tfsM=[[],[],[],[]];
 }
 
-function tfsEncrypt(blk) {
+function tfsEncrypt(blk, outBuffer, outOffset) {
   blk[0] ^= tfsKey[0];
   blk[1] ^= tfsKey[1];
   blk[2] ^= tfsKey[2];
@@ -153,7 +164,7 @@ function tfsEncrypt(blk) {
   setW(outBuffer,outOffset+12,blk[1]^tfsKey[7]);
 }
 
-function tfsDecrypt(blk) {
+function tfsDecrypt(blk, outBuffer, outOffset) {
   blk[0] ^= tfsKey[4];
   blk[1] ^= tfsKey[5];
   blk[2] ^= tfsKey[6];
@@ -169,9 +180,10 @@ function getW(a,i){ return a[i]|a[i+1]<<8|a[i+2]<<16|a[i+3]<<24; }
 function setW(a,i,w){ a.splice(i,4,w&0xFF,(w>>>8)&0xFF,(w>>>16)&0xFF,(w>>>24)&0xFF); }
 function rotw(w,n){ return ( w<<n | w>>>(32-n) ) & wMax; }
 function getB(x,n){ return (x>>>(n*8))&0xFF; }
-wMax = 0xffffffff;
+var wMax = 0xffffffff;
 
 exports.BLOCK_SIZE = 16;
+exports.clear = tfsClose;
 exports.decrypt = function(dataView, blockCount, key, cbcMode, options) {
     var first_blockcount = blockCount;
     if (typeof(options) !== 'object') {
@@ -185,40 +197,44 @@ exports.decrypt = function(dataView, blockCount, key, cbcMode, options) {
       options.percent_res = 5;
     }
 
-    tfsInit(key);
+    var outBuffer = new Array(blockCount * this.BLOCK_SIZE);
+    var outOffset = 0;
 
-    outBuffer = new Array(blockCount * this.BLOCK_SIZE);
-    outOffset = 0;
-
-    if (cbcMode) {
-        // skip initialization vector
-        dataView.seek(dataView.tell() + this.BLOCK_SIZE);
-        blockCount--;
-    }
-
-    while (blockCount--) {
-        var block = [dataView.getUint32(), dataView.getUint32(), dataView.getUint32(), dataView.getUint32()];
-
-        tfsDecrypt(block);
+    try {
+        tfsInit(key);
 
         if (cbcMode) {
-            var tell = dataView.tell();
-            dataView.seek(tell - 2*this.BLOCK_SIZE);
-            for (var i = 0; i < this.BLOCK_SIZE; i += 4) {
-                setW(outBuffer, outOffset + i, getW(outBuffer, outOffset + i) ^ dataView.getUint32());
+            // skip initialization vector
+            dataView.seek(dataView.tell() + this.BLOCK_SIZE);
+            blockCount--;
+        }
+
+        while (blockCount--) {
+            var block = [dataView.getUint32(), dataView.getUint32(), dataView.getUint32(), dataView.getUint32()];
+
+            tfsDecrypt(block, outBuffer, outOffset);
+
+            if (cbcMode) {
+                var tell = dataView.tell();
+                dataView.seek(tell - 2*this.BLOCK_SIZE);
+                for (var i = 0; i < this.BLOCK_SIZE; i += 4) {
+                    setW(outBuffer, outOffset + i, getW(outBuffer, outOffset + i) ^ dataView.getUint32());
+                }
+                dataView.seek(tell);
             }
-            dataView.seek(tell);
+
+            outOffset += this.BLOCK_SIZE;
+
+            var percent = parseInt(0.5 + 100.0 * (first_blockcount - blockCount - 1) / first_blockcount)
+            if (percent % options.percent_res == 0 || percent == 100) {
+              options.on_progress(percent);
+            }
         }
 
-        outOffset += this.BLOCK_SIZE;
-
-        var percent = parseInt(0.5 + 100.0 * (first_blockcount - blockCount - 1) / first_blockcount)
-        if (percent % options.percent_res == 0 || percent == 100) {
-          options.on_progress(percent);
-        }
+        return outBuffer;
+    } finally {
+        tfsClose();
     }
-
-    return outBuffer;
 };
 exports.encrypt = function(dataView, blockCount, key, cbcMode, options) {
     var first_blockcount = blockCount;
@@ -232,44 +248,48 @@ exports.encrypt = function(dataView, blockCount, key, cbcMode, options) {
       options.percent_res = 5;
     }
 
-    tfsInit(key);
+    var outBuffer = new Array(blockCount * this.BLOCK_SIZE);
+    var outOffset = 0;
 
-    outBuffer = new Array(blockCount * this.BLOCK_SIZE);
-    outOffset = 0;
-
-    if (cbcMode) {
-        // initialization vector
-        dataView.seek(0);
-        for (outOffset = 0; outOffset < this.BLOCK_SIZE; outOffset++) {
-            outBuffer[outOffset] = dataView.getUint8();
-        }
-        blockCount--;
-    }
-
-    while (blockCount--) {
-        var block = [dataView.getUint32(), dataView.getUint32(), dataView.getUint32(), dataView.getUint32()];
+    try {
+        tfsInit(key);
 
         if (cbcMode) {
-            var tell = dataView.tell();
-            dataView.seek(tell - 2*this.BLOCK_SIZE);
-            for (var i = 0; i < block.length; i++) {
-                block[i] ^= getW(outBuffer, outOffset - this.BLOCK_SIZE + i*4);
+            // initialization vector
+            dataView.seek(0);
+            for (outOffset = 0; outOffset < this.BLOCK_SIZE; outOffset++) {
+                outBuffer[outOffset] = dataView.getUint8();
             }
-            dataView.seek(tell);
+            blockCount--;
         }
 
-        tfsEncrypt(block);
+        while (blockCount--) {
+            var block = [dataView.getUint32(), dataView.getUint32(), dataView.getUint32(), dataView.getUint32()];
 
-        outOffset += this.BLOCK_SIZE;
+            if (cbcMode) {
+                var tell = dataView.tell();
+                dataView.seek(tell - 2*this.BLOCK_SIZE);
+                for (var i = 0; i < block.length; i++) {
+                    block[i] ^= getW(outBuffer, outOffset - this.BLOCK_SIZE + i*4);
+                }
+                dataView.seek(tell);
+            }
 
-        var percent = parseInt(0.5 + 100.0 * (first_blockcount - blockCount - 1) / first_blockcount)
-        if (percent % options.percent_res == 0 || percent == 100) {
-          options.on_progress(percent);
+            tfsEncrypt(block, outBuffer, outOffset);
+
+            outOffset += this.BLOCK_SIZE;
+
+            var percent = parseInt(0.5 + 100.0 * (first_blockcount - blockCount - 1) / first_blockcount)
+            if (percent % options.percent_res == 0 || percent == 100) {
+              options.on_progress(percent);
+            }
+
         }
 
+        return outBuffer;
+    } finally {
+        tfsClose();
     }
-
-    return outBuffer;
 };
 
 })(typeof module !== 'undefined' ? module.exports : (this.TwoFish = {}));

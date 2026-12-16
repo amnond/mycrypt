@@ -119,12 +119,46 @@ decrypt: function(buffer, passphrase, options) {
         var fieldView = this._decryptFields(keys, options);
 
         this._chunkWork(function() {
-
-            this._readAllRecords(fieldView, strictFieldTypeCheck);
+            // Collect plaintext field bytes and verify the HMAC before parsing
+            // headers/records out of decrypted data.
+            this._collectHashBytes(fieldView);
 
             this._chunkWork(function() {
 
                 this._verifyHMAC(keys, (function(pdb) { return function(matched) {
+                    var parseError = null;
+                    if (matched) {
+                        try {
+                            pdb._readAllRecords(fieldView, strictFieldTypeCheck);
+                        } catch (e) {
+                            parseError = e;
+                        }
+                    }
+
+                    // Wipe decrypted byte buffer and key material once parsed/rejected.
+                    if (fieldView && fieldView.buffer) {
+                        if (typeof ArrayBuffer !== 'undefined' && fieldView.buffer instanceof ArrayBuffer) {
+                            new Uint8Array(fieldView.buffer).fill(0);
+                        } else if (typeof fieldView.buffer.length === 'number') {
+                            for (var i = 0; i < fieldView.buffer.length; i++) {
+                                fieldView.buffer[i] = 0;
+                            }
+                        }
+                    }
+                    if (keys) {
+                        if (Array.isArray(keys.K)) {
+                            for (var kIdx = 0; kIdx < keys.K.length; kIdx++) keys.K[kIdx] = 0;
+                        }
+                        if (Array.isArray(keys.L)) {
+                            for (var lIdx = 0; lIdx < keys.L.length; lIdx++) keys.L[lIdx] = 0;
+                        }
+                    }
+                    if (Array.isArray(pdb._hashBytes)) {
+                        for (var hIdx = 0; hIdx < pdb._hashBytes.length; hIdx++) {
+                            pdb._hashBytes[hIdx] = 0;
+                        }
+                    }
+
                     // clean up raw data -- some of it won't be passable through worker interface, and there's no need for it anyway
                     try {
                         delete pdb._eofMarkerPos;
@@ -135,6 +169,8 @@ decrypt: function(buffer, passphrase, options) {
 
                     if (!matched) {
                         options.on_complete(new Error("HMAC didn't match -- something may be corrupted"));
+                    } else if (parseError) {
+                        options.on_complete(parseError);
                     } else {
                         options.on_complete(pdb); return;
                     }
@@ -178,7 +214,12 @@ _decryptFields: function(keys, options) {
         throw new Error("No encrypted fields found");
     }
 
-    return this._newjDataView(TwoFish.decrypt(this._view, numFieldBlocks, keys.K, true, options));
+    var rawFields = TwoFish.decrypt(this._view, numFieldBlocks, keys.K, true, options);
+    var view = this._newjDataView(rawFields);
+    if (Array.isArray(rawFields)) {
+        for (var i = 0; i < rawFields.length; i++) rawFields[i] = 0;
+    }
+    return view;
 },
 
 // check hash of plaintext fields
@@ -212,10 +253,40 @@ _getDecryptionKeys: function(passphrase) {
         return false;
     }
 
-    var keyView = this._newjDataView(TwoFish.decrypt(this._view, 4, stretchedKey));
+    var rawKeys = TwoFish.decrypt(this._view, 4, stretchedKey);
+    var keyView = this._newjDataView(rawKeys);
     var keys = { K: keyView.getBytes(32), L: keyView.getBytes(32) };
+    if (Array.isArray(rawKeys)) {
+        for (var i = 0; i < rawKeys.length; i++) rawKeys[i] = 0;
+    }
+    if (keyView && keyView.buffer) {
+        if (typeof ArrayBuffer !== 'undefined' && keyView.buffer instanceof ArrayBuffer) {
+            new Uint8Array(keyView.buffer).fill(0);
+        } else if (typeof keyView.buffer.length === 'number') {
+            for (var j = 0; j < keyView.buffer.length; j++) keyView.buffer[j] = 0;
+        }
+    }
+    for (var k = 0; k < stretchedKey.length; k++) stretchedKey[k] = 0;
 
     return keys;
+},
+
+_collectHashBytes: function(fieldView) {
+    this._isHashing = false;
+    this._hashBytes = [];
+
+    var field;
+    fieldView.seek(0);
+    while (field === undefined || field.type != 0xff) {
+        if (fieldView.tell() >= fieldView.byteLength) {
+            break;
+        }
+        field = this._readField(fieldView, true);
+    }
+
+    while (fieldView.tell() < fieldView.byteLength) {
+        this._readField(fieldView, false);
+    }
 },
 
 _readAllRecords: function(fieldView, strictFieldType) {
@@ -682,15 +753,27 @@ encrypt: function(passphrase, options) {
 
     // create, encrypt, and write master key and HMAC value
     var keys = { K: Crypto.util.randomBytes(32), L: Crypto.util.randomBytes(32) };
-    view.writeBytes(TwoFish.encrypt(this._newjDataView(keys.K.concat(keys.L)), 4, stretchedPassphrase));
+    try {
+        view.writeBytes(TwoFish.encrypt(this._newjDataView(keys.K.concat(keys.L)), 4, stretchedPassphrase));
 
-    // encrypt fields with a random IV, write it all out
-    var IV = Crypto.util.randomBytes(PWSafeDB.BLOCK_SIZE);
-    view.writeBytes(TwoFish.encrypt(this._newjDataView(IV.concat(fieldsBuffer)), (fieldsBuffer.length / PWSafeDB.BLOCK_SIZE)+1, keys.K, true, options));
+        // encrypt fields with a random IV, write it all out
+        var IV = Crypto.util.randomBytes(PWSafeDB.BLOCK_SIZE);
+        view.writeBytes(TwoFish.encrypt(this._newjDataView(IV.concat(fieldsBuffer)), (fieldsBuffer.length / PWSafeDB.BLOCK_SIZE)+1, keys.K, true, options));
 
-    // trailing data
-    view.writeBinaryString('PWS3-EOFPWS3-EOF');
-    view.writeBytes(Crypto.HMAC(Crypto.SHA256, this._hashBytes, keys.L, {asBytes: true}));
+        // trailing data
+        view.writeBinaryString('PWS3-EOFPWS3-EOF');
+        view.writeBytes(Crypto.HMAC(Crypto.SHA256, this._hashBytes, keys.L, {asBytes: true}));
+    } finally {
+        for (var ki = 0; ki < keys.K.length; ki++) keys.K[ki] = 0;
+        for (var li = 0; li < keys.L.length; li++) keys.L[li] = 0;
+        for (var si = 0; si < stretchedPassphrase.length; si++) stretchedPassphrase[si] = 0;
+        for (var fi = 0; fi < fieldsBuffer.length; fi++) fieldsBuffer[fi] = 0;
+        if (Array.isArray(this._hashBytes)) {
+            for (var hi = 0; hi < this._hashBytes.length; hi++) this._hashBytes[hi] = 0;
+        }
+        this._hashBytes = [];
+        this._isHashing = false;
+    }
 
     if (view.tell() != view.byteLength) {
         throw new Error('incorrectly calculated buffer length ('+view.tell()+', '+view.byteLength+')');

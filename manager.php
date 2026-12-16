@@ -80,10 +80,14 @@ $trustProxy = array_key_exists('trust_proxy', $config) ? (bool) $config['trust_p
 
 $remoteAddr = isset($_SERVER['REMOTE_ADDR']) && is_string($_SERVER['REMOTE_ADDR']) ? $_SERVER['REMOTE_ADDR'] : '';
 $isLoopback = in_array($remoteAddr, ['127.0.0.1', '::1'], true);
+$hasProxyHeaders = isset($_SERVER['HTTP_X_FORWARDED_PROTO'])
+    || isset($_SERVER['HTTP_X_FORWARDED_FOR'])
+    || isset($_SERVER['HTTP_X_FORWARDED_HOST'])
+    || isset($_SERVER['HTTP_FORWARDED']);
 $isHttps = (!empty($_SERVER['HTTPS']) && strtolower((string) $_SERVER['HTTPS']) !== 'off')
     || ($trustProxy && isset($_SERVER['HTTP_X_FORWARDED_PROTO'])
         && strtolower((string) $_SERVER['HTTP_X_FORWARDED_PROTO']) === 'https')
-    || $isLoopback;
+    || ($isLoopback && !$hasProxyHeaders);
 
 if ($requireHttps && !$isHttps) {
     respond(403, ['error' => 'HTTPS is required. Configure TLS or set require_https to false in config.php.']);
@@ -308,7 +312,10 @@ switch ($req) {
         if ($content === false) {
             respond(500, ['error' => 'Unable to read file']);
         }
-        respond(200, ['file_b64_content' => base64_encode($content)]);
+        respond(200, [
+            'file_b64_content' => base64_encode($content),
+            'sha256' => hash('sha256', $content),
+        ]);
         break;
 
     case 'set_file_b64content':
@@ -338,6 +345,18 @@ switch ($req) {
         if ($path === null) {
             respond(400, ['error' => 'Invalid file name']);
         }
+        $expectedSha256 = isset($json['expected_sha256']) ? $json['expected_sha256'] : null;
+        if ($expectedSha256 !== null) {
+            if (!is_string($expectedSha256) || preg_match('/\A[a-f0-9]{64}\z/', $expectedSha256) !== 1) {
+                respond(400, ['error' => 'Invalid expected_sha256']);
+            }
+            if (is_file($path)) {
+                $currentSha256 = hash_file('sha256', $path);
+                if ($currentSha256 === false || !hash_equals($expectedSha256, $currentSha256)) {
+                    respond(409, ['error' => 'The file was modified on the server since you opened it. Reload before saving to avoid overwriting changes.']);
+                }
+            }
+        }
         $tmp = @tempnam($realDataDir, '.upload-');
         if ($tmp === false) {
             respond(500, ['error' => 'Unable to write file']);
@@ -348,11 +367,17 @@ switch ($req) {
             respond(500, ['error' => 'Unable to write file']);
         }
         @chmod($tmp, 0600);
+        if (is_file($path)) {
+            $backupPath = $realDataDir . DIRECTORY_SEPARATOR . '.' . $name . '.psafe3.bak';
+            if (!is_link($backupPath) && @copy($path, $backupPath)) {
+                @chmod($backupPath, 0600);
+            }
+        }
         if (!@rename($tmp, $path)) {
             @unlink($tmp);
             respond(500, ['error' => 'Unable to store file']);
         }
-        respond(200, ['status' => 'ok']);
+        respond(200, ['status' => 'ok', 'sha256' => hash('sha256', $binary)]);
         break;
 
     default:

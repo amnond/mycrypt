@@ -199,10 +199,14 @@
             var ac = a.children.length > 0 ? 1 : 0; 
             var bc = b.children.length > 0 ? 1 : 0; 
             if (ac != bc) {
-                return bc - ac; // node or folder
+                return bc - ac; // folders before leaves
             }
 
-            return b.name.toLowerCase() < a.name.toLowerCase(); // Alphabetical order (case-insensitive)
+            var cmp = a.name.toLocaleLowerCase().localeCompare(b.name.toLocaleLowerCase());
+            if (cmp !== 0) {
+                return cmp;
+            }
+            return a.name.localeCompare(b.name);
         }
 
         function create_progress_bar(id) {
